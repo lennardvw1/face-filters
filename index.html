@@ -247,7 +247,7 @@
 <body>
   <header>
     <h1>Canvas Face Filter Studio</h1>
-    <p>Expression-Reactive Filters & Mood Reveal! Open your mouth, smile, or test expressions live.</p>
+    <p>3D Head-Turn & Tilt Tracking • Expression-Reactive Filters & Mood Reveal!</p>
   </header>
 
   <div class="stage" id="stage">
@@ -260,6 +260,7 @@
       <span id="moodText">Mood: Calm & Chill</span>
     </div>
     <div class="hud-actions">
+      <button id="mirrorBtn" title="Flip Camera Mirror">Mirror: ON</button>
       <button id="randomBtn" class="random-btn">Shuffle FX</button>
       <button id="resetPosBtn">Center</button>
     </div>
@@ -267,7 +268,7 @@
     <div class="overlay-banner" id="startOverlay">
       <div style="font-size: 1.05rem; font-weight: 600;">Choose a Video or Image Source</div>
       <div style="font-size: 0.82rem; color: #94a3b8; max-width: 460px;">
-        Click <strong>Enable Camera</strong> for live webcam expression tracking, or try <strong>Live Demo Face</strong> / <strong>Upload Photo</strong>.
+        Click <strong>Enable Camera</strong> for live 3D head-turn & expression tracking, or try <strong>Live Demo Face</strong> / <strong>Upload Photo</strong>.
       </div>
       <div class="banner-actions">
         <button id="startCamBtn" class="primary">Enable Camera</button>
@@ -379,6 +380,7 @@
     const modeBadge = document.getElementById("modeBadge");
     const moodDot = document.getElementById("moodDot");
     const moodText = document.getElementById("moodText");
+    const mirrorBtn = document.getElementById("mirrorBtn");
     const switchCamBtn = document.getElementById("switchCamBtn");
     const snapBtn = document.getElementById("snapBtn");
     const randomBtn = document.getElementById("randomBtn");
@@ -387,14 +389,15 @@
     const toastEl = document.getElementById("toast");
 
     const trackCanvas = document.createElement("canvas");
-    trackCanvas.width = 80;
-    trackCanvas.height = 60;
+    trackCanvas.width = 96;
+    trackCanvas.height = 72;
     const trackCtx = trackCanvas.getContext("2d", { willReadFrequently: true });
 
     const fxBuffer = document.createElement("canvas");
     const fxCtx = fxBuffer.getContext("2d", { willReadFrequently: true });
 
     let sourceMode = null; // "camera" | "demo" | "photo"
+    let isMirroredCam = true;
     let activeFilter = "mood";
     let activeLens = "none";
     let exprOverride = "auto";
@@ -409,7 +412,7 @@
       smile: 0,         // 0..1
       browTension: 0,   // 0..1
       mood: "neutral",  // "neutral" | "happy" | "surprised" | "angry" | "sad"
-      color: [56, 189, 248], // Smoothed RGB for Mood Reveal
+      color: [56, 189, 248],
       label: "Calm & Chill"
     };
 
@@ -421,12 +424,15 @@
       sad:       { label: "Blue & Gloomy",    rgb: [96, 165, 250],  hex: "#60a5fa", emoji: "😢" }
     };
 
+    // Full 3D Pose + Position state
     const faceState = {
       x: 0.5,
       y: 0.48,
       w: 0.34,
       h: 0.44,
-      tilt: 0,
+      roll: 0,      // Head tilt angle in radians (left/right shoulder tilt)
+      yaw: 0,       // Head turn left/right (-1 to +1)
+      pitch: 0,     // Head nod up/down (-1 to +1)
       offsetX: 0,
       offsetY: 0,
       detected: false
@@ -460,6 +466,12 @@
       }
     }
 
+    mirrorBtn.addEventListener("click", () => {
+      isMirroredCam = !isMirroredCam;
+      mirrorBtn.textContent = `Mirror: ${isMirroredCam ? "ON" : "OFF"}`;
+      showToast(`Camera mirror ${isMirroredCam ? "enabled" : "disabled"}`);
+    });
+
     startCamBtn.addEventListener("click", async () => {
       errorBox.style.display = "none";
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -479,8 +491,8 @@
         faceState.offsetX = 0;
         faceState.offsetY = 0;
         startOverlay.classList.add("hidden");
-        modeBadge.textContent = nativeDetector ? "Camera • Expression AI" : "Camera • Expression Track";
-        showToast("Camera connected! Try opening your mouth or smiling!");
+        modeBadge.textContent = nativeDetector ? "Camera • 3D Face AI" : "Camera • 3D Face Track";
+        showToast("Camera connected! Turn or tilt your head!");
       } catch (err) {
         startCamBtn.textContent = "Enable Camera";
         const reason = err && err.name === "NotAllowedError"
@@ -497,8 +509,8 @@
       faceState.offsetX = 0;
       faceState.offsetY = 0;
       startOverlay.classList.add("hidden");
-      modeBadge.textContent = "Interactive Demo Mode";
-      showToast("Demo mode active — avatar cycles expressions automatically!");
+      modeBadge.textContent = "Interactive 3D Demo";
+      showToast("Demo mode active — avatar turns & tilts in 3D!");
     });
 
     photoInput.addEventListener("change", (e) => {
@@ -542,7 +554,6 @@
       }
     }
 
-    // Expression simulator buttons
     document.querySelectorAll("[data-expr]").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("[data-expr]").forEach((b) => b.classList.remove("active"));
@@ -551,7 +562,6 @@
       });
     });
 
-    // Filter buttons
     document.querySelectorAll("[data-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("[data-filter]").forEach((b) => b.classList.remove("active"));
@@ -631,29 +641,85 @@
       scaleSlider.value = userScale.toFixed(2);
     }, { passive: false });
 
-    // Analyze face region pixels for mouth openness, smile width, and brow furrow
-    function analyzeFaceAndExpression(drawSource, isMirrored, skipPosition) {
-      trackCtx.save();
-      if (isMirrored) {
-        trackCtx.scale(-1, 1);
-        trackCtx.drawImage(drawSource, -trackCanvas.width, 0, trackCanvas.width, trackCanvas.height);
-      } else {
-        trackCtx.drawImage(drawSource, 0, 0, trackCanvas.width, trackCanvas.height);
+    // 1. Native AI Landmark & Bounding Box Tracker (exact screen-space alignment)
+    function updateFromNativeFace(face, srcW, srcH, mirrored) {
+      const box = face.boundingBox;
+      let normX = (box.x + box.width / 2) / srcW;
+      if (mirrored) normX = 1 - normX;
+      const normY = (box.y + box.height / 2) / srcH;
+
+      faceState.x += (normX - faceState.x) * 0.45;
+      faceState.y += (normY - faceState.y) * 0.45;
+      faceState.w += (box.width / srcW - faceState.w) * 0.35;
+      faceState.h += (box.height / srcH - faceState.h) * 0.35;
+      faceState.detected = true;
+
+      // Extract exact 3D head roll, yaw, and pitch from facial landmarks if provided
+      if (face.landmarks && face.landmarks.length > 0) {
+        const eyes = face.landmarks.filter((l) => l.type === "eye");
+        const nose = face.landmarks.find((l) => l.type === "nose");
+        const mouth = face.landmarks.find((l) => l.type === "mouth");
+
+        if (eyes.length >= 2) {
+          const pts = eyes.map((e) => {
+            const lx = mirrored ? (1 - e.locations[0].x / srcW) : (e.locations[0].x / srcW);
+            const ly = e.locations[0].y / srcH;
+            return { x: lx, y: ly };
+          }).sort((a, b) => a.x - b.x);
+
+          const leftEye = pts[0];
+          const rightEye = pts[1];
+          const dx = (rightEye.x - leftEye.x) * canvas.width;
+          const dy = (rightEye.y - leftEye.y) * canvas.height;
+          const targetRoll = Math.atan2(dy, dx);
+          faceState.roll += (targetRoll - faceState.roll) * 0.45;
+
+          const eyeMidX = (leftEye.x + rightEye.x) * 0.5;
+          const eyeMidY = (leftEye.y + rightEye.y) * 0.5;
+
+          if (nose) {
+            const nx = mirrored ? (1 - nose.locations[0].x / srcW) : (nose.locations[0].x / srcW);
+            const ny = nose.locations[0].y / srcH;
+            // Nose offset from eye midpoint gives 3D head turn (yaw) & nod (pitch)
+            const rawYaw = Math.max(-0.85, Math.min(0.85, ((nx - eyeMidX) / Math.max(0.05, faceState.w)) * 4.2));
+            faceState.yaw += (rawYaw - faceState.yaw) * 0.4;
+
+            const expectedNoseY = eyeMidY + faceState.h * 0.16;
+            const rawPitch = Math.max(-0.6, Math.min(0.6, ((ny - expectedNoseY) / Math.max(0.05, faceState.h)) * 3.5));
+            faceState.pitch += (rawPitch - faceState.pitch) * 0.35;
+          }
+
+          if (mouth && mouth.locations.length >= 2) {
+            const ys = mouth.locations.map((p) => p.y / srcH);
+            const mouthH = Math.max(...ys) - Math.min(...ys);
+            const openRatio = Math.min(1, Math.max(0, (mouthH / Math.max(0.05, faceState.h) - 0.04) * 7.5));
+            exprState.mouthOpen += (openRatio - exprState.mouthOpen) * 0.4;
+          }
+        }
       }
-      trackCtx.restore();
+    }
+
+    // 2. Fallback Pixel-Based 3D Face, Roll, Yaw & Expression Tracker (draws in exact screen coordinates)
+    function analyzeScreenCanvasPixels(skipPosition) {
+      trackCtx.clearRect(0, 0, trackCanvas.width, trackCanvas.height);
+      trackCtx.drawImage(canvas, 0, 0, trackCanvas.width, trackCanvas.height);
 
       const { data, width, height } = trackCtx.getImageData(0, 0, trackCanvas.width, trackCanvas.height);
       let sumX = 0, sumY = 0, count = 0;
       let minX = width, maxX = 0, minY = height, maxY = 0;
+      const skinPts = [];
 
-      for (let y = 4; y < height - 4; y++) {
-        for (let x = 8; x < width - 8; x++) {
+      for (let y = 3; y < height - 3; y++) {
+        for (let x = 4; x < width - 4; x++) {
           const i = (y * width + x) * 4;
           const r = data[i], g = data[i + 1], b = data[i + 2];
-          if (r > 75 && g > 40 && b > 20 && r > g && r > b && Math.abs(r - g) > 12) {
+          // Broad skin-tone classifier in RGB/YCbCr space
+          const isSkin = r > 70 && g > 38 && b > 18 && r > g && r > b && (r - Math.min(g, b)) > 15;
+          if (isSkin) {
             sumX += x;
             sumY += y;
             count++;
+            skinPts.push({ x, y });
             if (x < minX) minX = x;
             if (x > maxX) maxX = x;
             if (y < minY) minY = y;
@@ -662,24 +728,63 @@
         }
       }
 
-      if (!skipPosition && count > 45) {
+      if (!skipPosition && count > 40) {
         const cx = sumX / count / width;
         const cy = sumY / count / height;
-        const spanW = Math.max(0.22, Math.min(0.55, (maxX - minX) / width * 0.85));
+        const spanW = Math.max(0.22, Math.min(0.56, ((maxX - minX) / width) * 0.88));
         const spanH = spanW * 1.28;
-        faceState.x += (cx - faceState.x) * 0.22;
-        faceState.y += (cy - faceState.y) * 0.22;
-        faceState.w += (spanW - faceState.w) * 0.18;
-        faceState.h += (spanH - faceState.h) * 0.18;
+
+        faceState.x += (cx - faceState.x) * 0.35;
+        faceState.y += (cy - faceState.y) * 0.35;
+        faceState.w += (spanW - faceState.w) * 0.25;
+        faceState.h += (spanH - faceState.h) * 0.25;
         faceState.detected = true;
+
+        // Compute principal axis (head roll angle) from skin pixel covariance
+        const meanX = sumX / count;
+        const meanY = sumY / count;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (let k = 0; k < skinPts.length; k++) {
+          const dx = skinPts[k].x - meanX;
+          const dy = skinPts[k].y - meanY;
+          sxx += dx * dx;
+          syy += dy * dy;
+          sxy += dx * dy;
+        }
+        if (syy > sxx * 1.05) {
+          const rawRoll = 0.5 * Math.atan2(2 * sxy, syy - sxx);
+          const clampedRoll = Math.max(-0.65, Math.min(0.65, rawRoll));
+          faceState.roll += (clampedRoll - faceState.roll) * 0.3;
+        }
       }
 
-      // Sample lower-face mouth cavity & cheek contrast on the 80x60 buffer
+      // Estimate 3D Head Yaw (left/right turn) from left vs. right skin asymmetry around face center
       const fcx = Math.round((faceState.x + faceState.offsetX) * width);
       const fcy = Math.round((faceState.y + faceState.offsetY) * height);
       const fw = Math.max(12, Math.round(faceState.w * width));
       const fh = Math.max(14, Math.round(faceState.h * height));
 
+      let leftSkin = 0, rightSkin = 0;
+      const halfW = Math.round(fw * 0.52);
+      const halfH = Math.round(fh * 0.45);
+      for (let y = fcy - halfH; y <= fcy + halfH; y++) {
+        for (let x = fcx - halfW; x <= fcx + halfW; x++) {
+          if (x < 0 || x >= width || y < 0 || y >= height) continue;
+          const i = (y * width + x) * 4;
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          if (r > 70 && g > 38 && b > 18 && r > g && r > b) {
+            if (x < fcx) leftSkin++;
+            else if (x > fcx) rightSkin++;
+          }
+        }
+      }
+      const totalLR = leftSkin + rightSkin;
+      if (totalLR > 25 && !nativeDetector) {
+        const rawYaw = Math.max(-0.85, Math.min(0.85, ((rightSkin - leftSkin) / totalLR) * 2.4));
+        faceState.yaw += (rawYaw - faceState.yaw) * 0.28;
+      }
+
+      // Sample mouth cavity & brow tension
       const mouthCenterY = Math.min(height - 3, Math.max(2, Math.round(fcy + fh * 0.2)));
       const mouthHalfW = Math.max(3, Math.round(fw * 0.22));
       const mouthHalfH = Math.max(2, Math.round(fh * 0.13));
@@ -768,18 +873,11 @@
         try {
           const faces = await nativeDetector.detect(uploadedImg);
           if (faces.length > 0) {
-            const box = faces[0].boundingBox;
-            faceState.x = (box.x + box.width / 2) / uploadedImg.naturalWidth;
-            faceState.y = (box.y + box.height / 2) / uploadedImg.naturalHeight;
-            faceState.w = box.width / uploadedImg.naturalWidth;
-            faceState.h = box.height / uploadedImg.naturalHeight;
-            faceState.detected = true;
-            analyzeFaceAndExpression(uploadedImg, false, true);
+            updateFromNativeFace(faces[0], uploadedImg.naturalWidth, uploadedImg.naturalHeight, false);
             return;
           }
         } catch (e) {}
       }
-      analyzeFaceAndExpression(uploadedImg, false, false);
     }
 
     function drawDemoAvatar(t) {
@@ -791,15 +889,18 @@
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, w, h);
 
-      const swayX = Math.sin(t * 0.0016) * 0.035;
-      const swayY = Math.cos(t * 0.0021) * 0.02;
-      const tilt = Math.sin(t * 0.0016) * 0.1;
+      // Animate smooth 3D head turn (yaw), tilt (roll), and sway
+      const yaw = Math.sin(t * 0.0014) * 0.55;
+      const roll = Math.sin(t * 0.0011) * 0.22;
+      const pitch = Math.cos(t * 0.0017) * 0.15;
 
-      faceState.x = 0.5 + swayX;
-      faceState.y = 0.48 + swayY;
+      faceState.x = 0.5 + yaw * 0.08;
+      faceState.y = 0.48 + pitch * 0.05;
       faceState.w = 0.32;
       faceState.h = 0.44;
-      faceState.tilt = tilt;
+      faceState.roll = roll;
+      faceState.yaw = yaw;
+      faceState.pitch = pitch;
       faceState.detected = true;
 
       const cx = (faceState.x + faceState.offsetX) * w;
@@ -809,17 +910,28 @@
 
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(tilt);
+      ctx.rotate(roll);
 
+      // Shoulders
       ctx.fillStyle = "#334155";
       ctx.beginPath();
       ctx.ellipse(0, fh * 0.85, fw * 0.9, fh * 0.45, 0, Math.PI, 0);
       ctx.fill();
 
+      // Head silhouette
       ctx.fillStyle = "#f1c27d";
       ctx.beginPath();
       ctx.ellipse(0, 0, fw * 0.5, fh * 0.52, 0, 0, Math.PI * 2);
       ctx.fill();
+
+      // 3D foreshortened facial features shifted by yaw & pitch
+      const featureShiftX = yaw * fw * 0.24;
+      const featureShiftY = pitch * fh * 0.18;
+      const compressX = Math.max(0.65, 1 - Math.abs(yaw) * 0.35);
+
+      ctx.save();
+      ctx.translate(featureShiftX, featureShiftY);
+      ctx.scale(compressX, 1);
 
       ctx.strokeStyle = "#1e293b";
       ctx.lineWidth = Math.max(3, fw * 0.025);
@@ -870,6 +982,7 @@
         ctx.stroke();
       }
 
+      ctx.restore();
       ctx.restore();
     }
 
@@ -1237,12 +1350,12 @@
           ctx.stroke();
         });
         ctx.fillStyle = profile.hex;
-        ctx.font = `${Math.max(11, Math.round(fw * 0.058))}px monospace`;
-        ctx.fillText(`STATE: ${exprState.mood.toUpperCase()} | MOUTH: ${Math.round(openAmt * 100)}%`, -fw * 0.52, -fh * 0.58);
+        ctx.font = `${Math.max(11, Math.round(fw * 0.054))}px monospace`;
+        ctx.fillText(`YAW:${Math.round(faceState.yaw * 45)}° TILT:${Math.round(faceState.roll * 57)}°`, -fw * 0.52, -fh * 0.58);
       }
     }
 
-    function renderStackableFX(t, cx, cy, fw, fh, eyeY, eyeSpread, mouthY) {
+    function renderStackableFX(t, cx, cy, fw, fh, eyeY, eyeSpread, mouthY, yawShiftX, pitchShiftY, yawCompressX) {
       const isSurprised = exprState.mood === "surprised" || exprState.mouthOpen > 0.48;
       const isAngry = exprState.mood === "angry";
       const isSad = exprState.mood === "sad";
@@ -1256,8 +1369,9 @@
       if (isSurprised && activeFilter === "wizard") effectiveFX.add("sparkles");
 
       ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(faceState.tilt);
+      ctx.translate(cx + yawShiftX, cy + pitchShiftY);
+      ctx.rotate(faceState.roll);
+      ctx.scale(yawCompressX, 1);
 
       if (effectiveFX.has("blush")) {
         [-1, 1].forEach((side) => {
@@ -1289,7 +1403,8 @@
       if (effectiveFX.has("lasers")) {
         [-1, 1].forEach((side) => {
           const ex = side * eyeSpread;
-          const beamGrad = ctx.createLinearGradient(ex, eyeY, ex + side * fw * 0.9, eyeY + fh * 1.4);
+          const aimX = ex + side * fw * 0.8 + faceState.yaw * fw * 1.1;
+          const beamGrad = ctx.createLinearGradient(ex, eyeY, aimX, eyeY + fh * 1.4);
           beamGrad.addColorStop(0, "rgba(244, 63, 94, 0.95)");
           beamGrad.addColorStop(1, "rgba(244, 63, 94, 0)");
           ctx.strokeStyle = beamGrad;
@@ -1297,7 +1412,7 @@
           ctx.lineCap = "round";
           ctx.beginPath();
           ctx.moveTo(ex, eyeY);
-          ctx.lineTo(ex + side * fw * 0.9, eyeY + fh * 1.4);
+          ctx.lineTo(aimX, eyeY + fh * 1.4);
           ctx.stroke();
 
           ctx.fillStyle = "#fff";
@@ -1311,7 +1426,7 @@
         const colors = ["#ef4444", "#f97316", "#eab308", "#22c55e", "#3b82f6", "#a855f7"];
         const rw = fw * (0.22 + exprState.mouthOpen * 0.14);
         const stripeW = rw / colors.length;
-        const wave = Math.sin(t * 0.012) * 6;
+        const wave = Math.sin(t * 0.012) * 6 + faceState.yaw * fw * 0.25;
         colors.forEach((col, idx) => {
           ctx.fillStyle = col;
           ctx.globalAlpha = 0.86;
@@ -1352,9 +1467,9 @@
         for (let k = 0; k < 3; k++) {
           particles.push({
             type: "fire",
-            x: cx + (Math.random() - 0.5) * fw * 0.16,
-            y: cy + mouthY,
-            vx: (Math.random() - 0.5) * 3.2,
+            x: cx + yawShiftX + (Math.random() - 0.5) * fw * 0.16,
+            y: cy + pitchShiftY + mouthY,
+            vx: faceState.yaw * 4 + (Math.random() - 0.5) * 3.2,
             vy: Math.random() * 3.8 + 2.2,
             size: Math.random() * 12 + 8,
             life: 1
@@ -1544,13 +1659,19 @@
       const eyeSpread = fw * 0.21;
       const mouthY = fh * 0.17;
 
+      // Apply 3D head-turn perspective (yaw shift + horizontal foreshortening) and head-nod pitch
+      const yawShiftX = faceState.yaw * fw * 0.2;
+      const pitchShiftY = faceState.pitch * fh * 0.16;
+      const yawCompressX = Math.max(0.62, 1 - Math.abs(faceState.yaw) * 0.36);
+
       ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(faceState.tilt);
+      ctx.translate(cx + yawShiftX, cy + pitchShiftY);
+      ctx.rotate(faceState.roll);
+      ctx.scale(yawCompressX, 1);
       renderAccessories(t, fw, fh, eyeY, eyeSpread, mouthY);
       ctx.restore();
 
-      renderStackableFX(t, cx, cy, fw, fh, eyeY, eyeSpread, mouthY);
+      renderStackableFX(t, cx, cy, fw, fh, eyeY, eyeSpread, mouthY, yawShiftX, pitchShiftY, yawCompressX);
     }
 
     function loop(t) {
@@ -1559,27 +1680,24 @@
       if (sourceMode === "camera" && video.readyState >= 2) {
         ctx.save();
         ctx.filter = applyCSSColorGrade();
-        ctx.scale(-1, 1);
-        ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
+        if (isMirroredCam) {
+          ctx.scale(-1, 1);
+          ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
+        } else {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        }
         ctx.restore();
 
-        if (nativeDetector && t - lastNativeDetect > 90) {
+        if (nativeDetector && t - lastNativeDetect > 75) {
           lastNativeDetect = t;
           nativeDetector.detect(video).then((faces) => {
             if (faces.length > 0) {
-              const box = faces[0].boundingBox;
-              const rawX = (box.x + box.width / 2) / video.videoWidth;
-              const rawY = (box.y + box.height / 2) / video.videoHeight;
-              faceState.x += (rawX - faceState.x) * 0.35;
-              faceState.y += (rawY - faceState.y) * 0.35;
-              faceState.w += (box.width / video.videoWidth - faceState.w) * 0.3;
-              faceState.h += (box.height / video.videoHeight - faceState.h) * 0.3;
-              faceState.detected = true;
+              updateFromNativeFace(faces[0], video.videoWidth, video.videoHeight, isMirroredCam);
             }
           }).catch(() => {});
-          analyzeFaceAndExpression(video, true, true);
+          analyzeScreenCanvasPixels(true);
         } else if (!nativeDetector) {
-          analyzeFaceAndExpression(video, true, false);
+          analyzeScreenCanvasPixels(false);
         }
 
         updateMoodAndExpression(t);
@@ -1590,6 +1708,7 @@
         ctx.filter = applyCSSColorGrade();
         ctx.drawImage(uploadedImg, 0, 0, canvas.width, canvas.height);
         ctx.restore();
+        analyzeScreenCanvasPixels(Boolean(nativeDetector));
         updateMoodAndExpression(t);
         renderAllOverlays(t);
         applyPixelLens(t);
